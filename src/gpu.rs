@@ -28,10 +28,8 @@ pub struct GPU {
     sprite_size: u32,
     sprite_on: bool,
     lcdc0: bool,
-    lyc_inte: bool,
-    m0_inte: bool,
-    m1_inte: bool,
-    m2_inte: bool,
+    stat_inte: u8,
+    stat_cond: u8,
     scy: u8,
     scx: u8,
     winy: u8,
@@ -80,10 +78,8 @@ impl GPU {
             sprite_size: 8,
             sprite_on: false,
             lcdc0: false,
-            lyc_inte: false,
-            m2_inte: false,
-            m1_inte: false,
-            m0_inte: false,
+            stat_inte: 0,
+            stat_cond: 0,
             scy: 0,
             scx: 0,
             winy: 0,
@@ -165,20 +161,51 @@ impl GPU {
         }
     }
 
-    fn check_interrupt_lyc(&mut self) {
-        if self.lyc_inte && self.line == self.lyc {
+    fn set_stat_inte(&mut self, stat_inte: u8) {
+        let old_masked = self.stat_cond & self.stat_inte;
+        self.stat_inte = stat_inte & 0b01111000;
+        let new_masked = self.stat_cond & self.stat_inte;
+        if old_masked == 0 && new_masked != 0 {
             self.interrupt |= 0x02;
         }
     }
 
+    fn set_stat_cond(&mut self, bit: u8, high: bool) {
+        let old_masked = self.stat_cond & self.stat_inte;
+
+        if high {
+            self.stat_cond |= bit;
+        }
+        else {
+            self.stat_cond &= 0xFF ^ bit;
+        }
+        let new_masked = self.stat_cond & self.stat_inte;
+
+        if old_masked == 0 && new_masked != 0 {
+            self.interrupt |= 0x02;
+        }
+    }
+
+    fn check_interrupt_lyc(&mut self) {
+        self.set_stat_cond(1 << 6, self.line == self.lyc);
+    }
+
     fn change_mode(&mut self, mode: u8) {
+        if mode <= 2 {
+            // set new mode first in STAT
+            self.set_stat_cond(8 << mode, true)
+        }
+        if self.mode <= 2 {
+            // clear old mode second
+            self.set_stat_cond(8 << self.mode, false)
+        }
+
         self.mode = mode;
 
-        if match self.mode {
+        match self.mode {
             0 => {
                 self.renderscan();
                 self.hblanking = true;
-                self.m0_inte
             }
             1 => {
                 // Vertical blank
@@ -186,19 +213,14 @@ impl GPU {
                 self.interrupt |= 0x01;
                 self.updated = true;
                 self.first_frame = false;
-                self.m1_inte
             }
-            2 => self.m2_inte,
             3 => {
                 if self.win_on && self.wy_trigger == false && self.line == self.winy {
                     self.wy_trigger = true;
                     self.wy_pos = -1;
                 }
-                false
             }
-            _ => false,
-        } {
-            self.interrupt |= 0x02;
+            _ => {}
         }
     }
 
@@ -217,10 +239,7 @@ impl GPU {
                     | (if self.lcdc0 { 0x01 } else { 0 })
             }
             0xFF41 => {
-                0x80 | (if self.lyc_inte { 0x40 } else { 0 })
-                    | (if self.m2_inte { 0x20 } else { 0 })
-                    | (if self.m1_inte { 0x10 } else { 0 })
-                    | (if self.m0_inte { 0x08 } else { 0 })
+                0x80 | (self.stat_inte & 0b01111000)
                     | (if self.line == self.lyc { 0x04 } else { 0 })
                     | self.mode
             }
@@ -305,10 +324,7 @@ impl GPU {
                 }
             }
             0xFF41 => {
-                self.lyc_inte = v & 0x40 == 0x40;
-                self.m2_inte = v & 0x20 == 0x20;
-                self.m1_inte = v & 0x10 == 0x10;
-                self.m0_inte = v & 0x08 == 0x08;
+                self.set_stat_inte(v & 0b01111000);
             }
             0xFF42 => self.scy = v,
             0xFF43 => self.scx = v,
