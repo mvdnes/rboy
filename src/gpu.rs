@@ -19,6 +19,7 @@ pub struct GPU {
     mode: u8,
     modeclock: u32,
     line: u8,
+    ly: u8,
     lyc: u8,
     lcd_on: bool,
     win_tilemap: u16,
@@ -35,7 +36,9 @@ pub struct GPU {
     winy: u8,
     winx: u8,
     wy_trigger: bool,
+    wx_trigger: bool,
     wy_pos: i32,
+    wx_pos: i32,
     palbr: u8,
     pal0r: u8,
     pal1r: u8,
@@ -69,6 +72,7 @@ impl GPU {
             mode: 0,
             modeclock: 0,
             line: 0,
+            ly: 0,
             lyc: 0,
             lcd_on: false,
             win_tilemap: 0x9C00,
@@ -85,7 +89,9 @@ impl GPU {
             winy: 0,
             winx: 0,
             wy_trigger: false,
+            wx_trigger: true,
             wy_pos: -1,
+            wx_pos: -1,
             palbr: 0,
             pal0r: 0,
             pal1r: 1,
@@ -132,12 +138,18 @@ impl GPU {
             if self.modeclock >= 456 {
                 self.modeclock -= 456;
                 self.line = (self.line + 1) % 154;
+                self.ly = self.line;
                 self.check_interrupt_lyc();
 
                 // This is a VBlank line
                 if self.line >= 144 && self.mode != 1 {
                     self.change_mode(1);
                 }
+            }
+            if self.line == 153 && self.modeclock >= 4 {
+                // LY is set to 0 early in VBlank
+                self.ly = 0;
+                self.check_interrupt_lyc();
             }
 
             // This is a normal line
@@ -147,7 +159,7 @@ impl GPU {
                         self.change_mode(2);
                     }
                 } else if self.modeclock <= (80 + 172) {
-                    // 252 cycles
+                    // ends at cycle 252
                     if self.mode != 3 {
                         self.change_mode(3);
                     }
@@ -157,7 +169,26 @@ impl GPU {
                         self.change_mode(0);
                     }
                 }
+                self.check_win_triggers();
             }
+        }
+    }
+
+    fn check_win_triggers(&mut self) {
+        if !self.wy_trigger && self.line == self.winy {
+            self.wy_trigger = true;
+            self.wy_pos = -1;
+        }
+        if self.win_on
+            && self.wy_trigger
+            && !self.wx_trigger
+            && self.winx >= 7
+            && self.winx <= 166
+            && self.modeclock.saturating_sub(80 - 7) >= self.winx as u32
+        {
+            self.wx_trigger = true;
+            self.wx_pos = self.winx as i32 - 7;
+            self.wy_pos += 1;
         }
     }
 
@@ -187,7 +218,7 @@ impl GPU {
     }
 
     fn check_interrupt_lyc(&mut self) {
-        self.set_stat_cond(1 << 6, self.line == self.lyc);
+        self.set_stat_cond(1 << 6, self.ly == self.lyc);
     }
 
     fn change_mode(&mut self, mode: u8) {
@@ -202,6 +233,14 @@ impl GPU {
 
         self.mode = mode;
 
+        // modes are:
+        // 2 3 0
+        // 2 3 0
+        // 2 3 0
+        // ...
+        // 1
+        // 1
+        // ...
         match self.mode {
             0 => {
                 self.renderscan();
@@ -211,14 +250,14 @@ impl GPU {
                 // Vertical blank
                 self.wy_trigger = false;
                 self.interrupt |= 0x01;
+                // At start of VBlank, also trigger interrupt as if switching to mode 2
+		self.set_stat_cond(8 << 2, true);
+		self.set_stat_cond(8 << 2, false);
                 self.updated = true;
                 self.first_frame = false;
             }
-            3 => {
-                if self.win_on && self.wy_trigger == false && self.line == self.winy {
-                    self.wy_trigger = true;
-                    self.wy_pos = -1;
-                }
+            2 => {
+                self.wx_trigger = false;
             }
             _ => {}
         }
@@ -240,12 +279,12 @@ impl GPU {
             }
             0xFF41 => {
                 0x80 | (self.stat_inte & 0b01111000)
-                    | (if self.line == self.lyc { 0x04 } else { 0 })
+                    | (if self.ly == self.lyc { 0x04 } else { 0 })
                     | self.mode
             }
             0xFF42 => self.scy,
             0xFF43 => self.scx,
-            0xFF44 => self.line,
+            0xFF44 => self.ly,
             0xFF45 => self.lyc,
             0xFF46 => 0, // Write only
             0xFF47 => self.palbr,
@@ -313,8 +352,10 @@ impl GPU {
                 if orig_lcd_on && !self.lcd_on {
                     self.modeclock = 0;
                     self.line = 0;
+                    self.ly = 0;
                     self.mode = 0;
                     self.wy_trigger = false;
+                    self.wx_trigger = false;
                     self.first_frame = true;
                     self.clear_screen();
                 }
@@ -458,9 +499,7 @@ impl GPU {
     fn draw_bg(&mut self) {
         let drawbg = self.gbmode == GbMode::Color || self.lcdc0;
 
-        let wx_trigger = self.winx <= 166;
-        let winy = if self.win_on && self.wy_trigger && wx_trigger {
-            self.wy_pos += 1;
+        let winy = if self.wx_trigger {
             self.wy_pos
         } else {
             -1
@@ -476,7 +515,7 @@ impl GPU {
         let bgtiley = (bgy as u16 >> 3) & 31;
 
         for x in 0..SCREEN_W {
-            let winx = -((self.winx as i32) - 7) + (x as i32);
+            let winx = -self.wx_pos + (x as i32);
             let bgx = self.scx as u32 + x as u32;
 
             let (tilemapbase, tiley, tilex, pixely, pixelx) = if winy >= 0 && winx >= 0 {
