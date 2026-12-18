@@ -52,9 +52,17 @@ Now you can look below for the Keybindings section below.
 | Key on Keyboard   | Emulator Action                     |
 | ----------------- | ----------------------------------- |
 | 1                 | Switch to 1:1 scale                 |
+| 2                 | Switch to 2:1 scale                 |
+| 3                 | Switch to 3:1 scale                 |
+| 4                 | Switch to 4:1 scale                 |
+| 5                 | Switch to 5:1 scale                 |
+| 6                 | Switch to 6:1 scale                 |
 | R                 | Restore scale given on command line |
 | Left Shift (Hold) | Unrestricted Speed Mode             |
 | T                 | Change pixel interpolation          |
+| M                 | Mute/unmute sound                   |
+| Esc, P            | Pause/unpause emulation             |
+| Q                 | Quit emulator (only while paused)   |
 
 ## Implemented
 

@@ -4,10 +4,15 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample};
 use rboy::device::Device;
 use std::io::{self, Read};
-use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
+use std::sync::mpsc::{self, Receiver, RecvError, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use winit::platform::pump_events::{EventLoopExtPumpEvents, PumpStatus};
+use winit::event_loop::EventLoopProxy;
+
+use crate::app::BackgroundMode;
+
+mod app;
+mod tint;
 
 const EXITCODE_SUCCESS: i32 = 0;
 const EXITCODE_CPULOADFAILS: i32 = 2;
@@ -22,19 +27,10 @@ enum GBEvent {
     KeyDown(rboy::KeypadKey),
     SpeedUp,
     SpeedDown,
-}
-
-#[cfg(target_os = "windows")]
-fn create_window_builder(romname: &str) -> winit::window::WindowBuilder {
-    use winit::platform::windows::WindowBuilderExtWindows;
-    return winit::window::WindowBuilder::new()
-        .with_drag_and_drop(false)
-        .with_title("RBoy - ".to_owned() + romname);
-}
-
-#[cfg(not(target_os = "windows"))]
-fn create_window_builder(romname: &str) -> winit::window::WindowBuilder {
-    return winit::window::WindowBuilder::new().with_title("RBoy - ".to_owned() + romname);
+    Sleep,
+    Wake,
+    Mute,
+    Unmute,
 }
 
 #[derive(Debug)]
@@ -113,6 +109,13 @@ fn real_main() -> i32 {
                 .value_parser(parse_scale_var),
         )
         .arg(
+            clap::Arg::new("background")
+                .help("Stop the emulator while the window is unfocused")
+                .short('b')
+                .long("back")
+                .action(clap::ArgAction::SetTrue),
+        )
+        .arg(
             clap::Arg::new("audio")
                 .help("Enables audio")
                 .short('a')
@@ -149,6 +152,11 @@ fn real_main() -> i32 {
     let opt_skip_checksum = matches.get_one::<bool>("skip-checksum").copied().unwrap();
     let filename = matches.get_one::<String>("filename").unwrap();
     let scale = matches.get_one::<u32>("scale").copied().unwrap_or(2);
+    let opt_background = if matches.get_one::<bool>("background").copied().unwrap() {
+        BackgroundMode::Pause
+    } else {
+        BackgroundMode::Play
+    };
 
     if test_mode {
         return run_test_mode(filename, opt_classic, opt_skip_checksum);
@@ -176,10 +184,12 @@ fn real_main() -> i32 {
     }
 
     let mut cpal_audio_stream = None;
+    let mut audio_buffer = None;
     if opt_audio {
         let player = CpalPlayer::get();
         match player {
             Some((v, s)) => {
+                audio_buffer = Some(v.buffer());
                 cpu.enable_audio(Box::new(v) as Box<dyn rboy::AudioPlayer>, !is_new_start);
                 cpal_audio_stream = Some(s);
             }
@@ -192,149 +202,25 @@ fn real_main() -> i32 {
     let romname = cpu.romname();
 
     let (sender1, receiver1) = mpsc::channel();
-    let (sender2, receiver2) = mpsc::sync_channel(1);
 
-    let mut event_loop = winit::event_loop::EventLoop::new().unwrap();
-    let window_builder = create_window_builder(&romname);
-    let (window, display) = glium::backend::glutin::SimpleWindowBuilder::new()
-        .set_window_builder(window_builder)
-        .build(&event_loop);
-    set_window_size(&window, scale);
+    let mut app = app::App::new(romname, scale, opt_background, sender1);
 
-    let mut texture = glium::texture::texture2d::Texture2d::empty_with_format(
-        &display,
-        glium::texture::UncompressedFloatFormat::U8U8U8,
-        glium::texture::MipmapsOption::NoMipmap,
-        rboy::SCREEN_W as u32,
-        rboy::SCREEN_H as u32,
-    )
-    .unwrap();
+    let event_loop = winit::event_loop::EventLoop::with_user_event()
+        .build()
+        .unwrap();
 
-    let mut renderoptions = <RenderOptions as Default>::default();
+    let proxy = event_loop.create_proxy();
 
-    let cputhread = thread::spawn(move || run_cpu(cpu, sender2, receiver1));
+    let cputhread = thread::spawn(move || run_cpu(cpu, audio_buffer, proxy, receiver1));
 
-    event_loop.set_control_flow(winit::event_loop::ControlFlow::Poll);
-    'evloop: loop {
-        let timeout = Some(std::time::Duration::ZERO);
-        let status = event_loop.pump_events(timeout, |ev, elwt| {
-            use winit::event::ElementState::{Pressed, Released};
-            use winit::event::{Event, WindowEvent};
-            use winit::keyboard::{Key, NamedKey};
+    event_loop.run_app(&mut app).unwrap();
+    // CPU thread stops when run_app returns because proxy is disconnected when event_loop is dropped.
 
-            match ev {
-                Event::WindowEvent { event, .. } => match event {
-                    WindowEvent::CloseRequested => elwt.exit(),
-                    WindowEvent::KeyboardInput {
-                        event: keyevent, ..
-                    } => match (keyevent.state, keyevent.logical_key.as_ref()) {
-                        (Pressed, Key::Named(NamedKey::Escape)) => elwt.exit(),
-                        (Pressed, Key::Character("1")) => set_window_size(&window, 1),
-                        (Pressed, Key::Character("r" | "R")) => set_window_size(&window, scale),
-                        (Pressed, Key::Named(NamedKey::Shift)) => {
-                            let _ = sender1.send(GBEvent::SpeedUp);
-                        }
-                        (Released, Key::Named(NamedKey::Shift)) => {
-                            let _ = sender1.send(GBEvent::SpeedDown);
-                        }
-                        (Pressed, Key::Character("t" | "T")) => {
-                            renderoptions.linear_interpolation =
-                                !renderoptions.linear_interpolation;
-                        }
-                        (Pressed, winitkey) => {
-                            if let Some(key) = winit_to_keypad(winitkey) {
-                                let _ = sender1.send(GBEvent::KeyDown(key));
-                            }
-                        }
-                        (Released, winitkey) => {
-                            if let Some(key) = winit_to_keypad(winitkey) {
-                                let _ = sender1.send(GBEvent::KeyUp(key));
-                            }
-                        }
-                    },
-                    _ => (),
-                },
-                _ => (),
-            }
-        });
-
-        if let PumpStatus::Exit(_) = status {
-            break 'evloop;
-        }
-        match receiver2.recv() {
-            Ok(data) => recalculate_screen(&display, &mut texture, &*data, &renderoptions),
-            Err(..) => break 'evloop, // Remote end has hung-up
-        }
-    }
-
+    drop(app);
     drop(cpal_audio_stream);
-    drop(receiver2); // Stop CPU thread by disconnecting
     let _ = cputhread.join();
 
     EXITCODE_SUCCESS
-}
-
-fn winit_to_keypad(key: winit::keyboard::Key<&str>) -> Option<rboy::KeypadKey> {
-    use winit::keyboard::{Key, NamedKey};
-    match key {
-        Key::Character("Z" | "z") => Some(rboy::KeypadKey::A),
-        Key::Character("X" | "x") => Some(rboy::KeypadKey::B),
-        Key::Named(NamedKey::ArrowUp) => Some(rboy::KeypadKey::Up),
-        Key::Named(NamedKey::ArrowDown) => Some(rboy::KeypadKey::Down),
-        Key::Named(NamedKey::ArrowLeft) => Some(rboy::KeypadKey::Left),
-        Key::Named(NamedKey::ArrowRight) => Some(rboy::KeypadKey::Right),
-        Key::Named(NamedKey::Space) => Some(rboy::KeypadKey::Select),
-        Key::Named(NamedKey::Enter) => Some(rboy::KeypadKey::Start),
-        _ => None,
-    }
-}
-
-fn recalculate_screen<
-    T: glium::glutin::surface::SurfaceTypeTrait + glium::glutin::surface::ResizeableSurface + 'static,
->(
-    display: &glium::Display<T>,
-    texture: &mut glium::texture::texture2d::Texture2d,
-    datavec: &[u8],
-    renderoptions: &RenderOptions,
-) {
-    use glium::Surface;
-
-    let interpolation_type = if renderoptions.linear_interpolation {
-        glium::uniforms::MagnifySamplerFilter::Linear
-    } else {
-        glium::uniforms::MagnifySamplerFilter::Nearest
-    };
-
-    let rawimage2d = glium::texture::RawImage2d {
-        data: std::borrow::Cow::Borrowed(datavec),
-        width: rboy::SCREEN_W as u32,
-        height: rboy::SCREEN_H as u32,
-        format: glium::texture::ClientFormat::U8U8U8,
-    };
-    texture.write(
-        glium::Rect {
-            left: 0,
-            bottom: 0,
-            width: rboy::SCREEN_W as u32,
-            height: rboy::SCREEN_H as u32,
-        },
-        rawimage2d,
-    );
-
-    // We use a custom BlitTarget to transform OpenGL coordinates to row-column coordinates
-    let target = display.draw();
-    let (target_w, target_h) = target.get_dimensions();
-    texture.as_surface().blit_whole_color_to(
-        &target,
-        &glium::BlitTarget {
-            left: 0,
-            bottom: target_h,
-            width: target_w as i32,
-            height: -(target_h as i32),
-        },
-        interpolation_type,
-    );
-    target.finish().unwrap();
 }
 
 fn warn(message: &str) {
@@ -362,19 +248,27 @@ fn construct_cpu(
     Some(Box::new(c))
 }
 
-fn run_cpu(mut cpu: Box<Device>, sender: SyncSender<Vec<u8>>, receiver: Receiver<GBEvent>) {
-    let periodic = timer_periodic(16);
+fn run_cpu(
+    mut cpu: Box<Device>,
+    audio: Option<Arc<Mutex<AudioBuffer>>>,
+    sender: EventLoopProxy<Vec<u8>>,
+    receiver: Receiver<GBEvent>,
+) {
+    let period = std::time::Duration::from_millis(16);
     let mut limit_speed = true;
 
     let waitticks = (4194304f64 / 1000.0 * 16.0).round() as u32;
     let mut ticks = 0;
 
     'outer: loop {
+        let start = std::time::Instant::now();
         while ticks < waitticks {
             ticks += cpu.do_cycle();
             if cpu.check_and_reset_gpu_updated() {
                 let data = cpu.get_gpu_data().to_vec();
-                if let Err(TrySendError::Disconnected(..)) = sender.try_send(data) {
+                // Send the GPU data to the app event loop.
+                if sender.send_event(data).is_err() {
+                    // The application is closing.
                     break 'outer;
                 }
             }
@@ -392,6 +286,24 @@ fn run_cpu(mut cpu: Box<Device>, sender: SyncSender<Vec<u8>>, receiver: Receiver
                         limit_speed = true;
                         cpu.sync_audio();
                     }
+                    GBEvent::Wake => (),
+                    GBEvent::Sleep => {
+                        // Wait until we are told to wake or the application closes.
+                        if sleep(&receiver).is_err() {
+                            // The application is closing.
+                            break 'recv;
+                        }
+                    }
+                    GBEvent::Mute => {
+                        if let Some(audio) = audio.as_ref() {
+                            audio.lock().unwrap().set_mute(true)
+                        }
+                    }
+                    GBEvent::Unmute => {
+                        if let Some(audio) = audio.as_ref() {
+                            audio.lock().unwrap().set_mute(false)
+                        }
+                    }
                 },
                 Err(TryRecvError::Empty) => break 'recv,
                 Err(TryRecvError::Disconnected) => break 'outer,
@@ -399,35 +311,77 @@ fn run_cpu(mut cpu: Box<Device>, sender: SyncSender<Vec<u8>>, receiver: Receiver
         }
 
         if limit_speed {
-            let _ = periodic.recv();
+            // Wait for the remainder of the period, or yield to avoid hogging the CPU.
+            if let Some(remaining) = period.checked_sub(start.elapsed()) {
+                std::thread::sleep(remaining);
+            } else {
+                std::thread::yield_now();
+            }
+        } else {
+            std::thread::yield_now();
         }
     }
 }
 
-fn timer_periodic(ms: u64) -> Receiver<()> {
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    std::thread::spawn(move || loop {
-        std::thread::sleep(std::time::Duration::from_millis(ms));
-        if tx.send(()).is_err() {
-            break;
+/// Sleep until receiving the [`GBEvent::Wake`], or error if the channel
+/// has disconnected because the application is closing.
+fn sleep(receiver: &Receiver<GBEvent>) -> Result<(), RecvError> {
+    loop {
+        if matches!(receiver.recv()?, GBEvent::Wake) {
+            return Ok(());
         }
-    });
-    rx
+    }
 }
 
-fn set_window_size(window: &winit::window::Window, scale: u32) {
-    let _ = window.request_inner_size(winit::dpi::LogicalSize::<u32>::from((
-        rboy::SCREEN_W as u32 * scale,
-        rboy::SCREEN_H as u32 * scale,
-    )));
+/// An object that stores the shared state of the audio buffer.
+struct AudioBuffer {
+    /// The audio data.
+    data: Vec<(f32, f32)>,
+    /// True if the audio is muted.
+    mute: bool,
+}
+
+impl AudioBuffer {
+    /// Create an empty unmuted audio buffer.
+    pub fn new() -> Self {
+        Self {
+            data: Vec::new(),
+            mute: false,
+        }
+    }
+    /// True if the audio is muted.
+    pub fn is_mute(&self) -> bool {
+        self.mute
+    }
+    /// Set the audio to mute or not.
+    pub fn set_mute(&mut self, is_mute: bool) {
+        self.mute = is_mute;
+    }
+}
+
+impl std::ops::Deref for AudioBuffer {
+    type Target = Vec<(f32, f32)>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.data
+    }
+}
+
+impl std::ops::DerefMut for AudioBuffer {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.data
+    }
 }
 
 struct CpalPlayer {
-    buffer: Arc<Mutex<Vec<(f32, f32)>>>,
+    buffer: Arc<Mutex<AudioBuffer>>,
     sample_rate: u32,
 }
 
 impl CpalPlayer {
+    fn buffer(&self) -> Arc<Mutex<AudioBuffer>> {
+        self.buffer.clone()
+    }
     fn get() -> Option<(CpalPlayer, cpal::Stream)> {
         let device = match cpal::default_host().default_output_device() {
             Some(e) => e,
@@ -468,7 +422,7 @@ impl CpalPlayer {
 
         let err_fn = |err| eprintln!("An error occurred on the output audio stream: {}", err);
 
-        let shared_buffer = Arc::new(Mutex::new(Vec::new()));
+        let shared_buffer = Arc::new(Mutex::new(AudioBuffer::new()));
         let stream_buffer = shared_buffer.clone();
 
         let player = CpalPlayer {
@@ -569,9 +523,16 @@ impl CpalPlayer {
 
 fn cpal_thread<T: Sample + FromSample<f32>>(
     outbuffer: &mut [T],
-    audio_buffer: &Arc<Mutex<Vec<(f32, f32)>>>,
+    audio_buffer: &Arc<Mutex<AudioBuffer>>,
 ) {
+    // Ensure that if no data is written, then the outbuffer will be silent.
+    outbuffer.fill(T::from_sample(0.0));
     let mut inbuffer = audio_buffer.lock().unwrap();
+    // Drop all the audio data if the audio is muted.
+    if inbuffer.is_mute() {
+        inbuffer.clear();
+        return;
+    }
     let outlen = ::std::cmp::min(outbuffer.len() / 2, inbuffer.len());
     for (i, (in_l, in_r)) in inbuffer.drain(..outlen).enumerate() {
         outbuffer[i * 2] = T::from_sample(in_l);
